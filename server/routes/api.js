@@ -14,6 +14,7 @@ import { CreativeService } from '../services/creativeService.js';
 import { ExifFrameService } from '../services/exifFrameService.js';
 import { applyProviderPreset } from '../services/providerPresets.js';
 import { publicPhoto, parsePhotoQuery } from '../services/photoQuery.js';
+import { foregroundMask } from '../services/foregroundService.js';
 
 // Use native fetch (Node.js 18+)
 const fetch = globalThis.fetch || (await import('node-fetch')).default;
@@ -478,6 +479,20 @@ export function createApiRouter(galleryService, aiAnalysisService, vectorSearchS
   });
 
   // ==================== IMAGES ====================
+
+  router.get('/subject-mask/:id', async (req, res) => {
+    const photo = galleryService.getPhoto(req.params.id);
+    if (!photo) return res.sendStatus(404);
+    try {
+      const { status, mask } = await foregroundMask(galleryService, photo);
+      if (!mask) return res.sendStatus(status);
+      res.set('Cache-Control', 'private, max-age=3600');
+      res.type('png').send(mask);
+    } catch (error) {
+      console.warn('Local foreground segmentation unavailable:', error.message);
+      res.sendStatus(503);
+    }
+  });
 
   /**
    * GET /api/image/:id

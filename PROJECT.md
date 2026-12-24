@@ -1,6 +1,6 @@
 # SmartGallery 项目文档
 
-> 最后更新：2026-03-27（晚间优化）
+> 最后更新：2026-12-24（像素拉伸与主体保护）
 > 维护者：spkleo + sprinkler
 > 本文档供所有后续 AI 开发会话参考，请在每次有重大变更时更新本文档。
 
@@ -40,6 +40,8 @@ smart-gallery/
 │   ├── DreamParticles.tsx         # 粒子效果背景（沙粒效果）
 │   ├── LazyImage.tsx              # 懒加载图片组件（Intersection Observer）
 │   ├── Lightbox.tsx               # 灯箱查看器（放大查看）
+│   ├── PixelStretchPanel.tsx     # 像素拉伸编辑器
+│   ├── pixelStretch/             # 取样、分块、蒙版与画布合成
 │   ├── ProtectedImage.tsx         # 图片保护组件（防右键/拖拽）
 │   ├── Slideshow.tsx              # 幻灯片主组件（Phase 1 拆分完成）
 │   ├── TimelineView.tsx           # 时间线视图
@@ -62,6 +64,7 @@ smart-gallery/
 │   ├── services/
 │   │   ├── aiAnalysisService.js  # AI 分析服务
 │   │   ├── galleryService.js     # 画廊数据服务
+│   │   ├── foregroundService.js  # 调用 foreground.swift 生成前景蒙版
 │   │   ├── imageProcessor.js     # 图片处理（缩略图、EXIF）
 │   │   ├── orientationService.js # 横竖屏检测
 │   │   └── vectorSearchService.js # 向量搜索服务
@@ -113,6 +116,13 @@ smart-gallery/
 - 禁用 Ctrl+S / Cmd+S
 - CSS 层面防护
 
+### 4.6 像素拉伸
+- 在灯箱打开像素拉伸。单侧拉伸保留取样线另一侧的原图，全幅条纹支持横向和纵向，错落色块默认横向取样，自由分块支持四边取样。
+- 点「自动提取主体」或「自动识别人像」，切到「蒙版」检查绿色保护区。保护笔、多边形和擦除可修正轮廓。切换拉伸方式会保留同一张照片上的蒙版。
+- 「背景取样避开主体」默认开启。取样线穿过保护区时，沿拉伸方向在两侧寻找附近的背景像素。关闭后可刻意拉出主体颜色。
+- 预览长边最多 1800 px。导出时使用原图坐标重绘 PNG，不写回图库。切换照片或关闭面板会清除本次编辑。
+- 使用 Node 24 运行 `node --test scripts/pixel-stretch-test.js` 检查取样与分块。
+
 ---
 
 ## 五、服务架构
@@ -126,6 +136,8 @@ Vite Dev Server (:3000)  ← 前端 + API 代理
     ↓ proxy /api/* 
 Express Backend (:3001)  ← 图片处理 + WebSocket
 ```
+
+「自动提取主体」调用 `GET /photowall/api/subject-mask/:id`。图库服务器用已校正方向的预览图调用 Apple Vision，返回灰度 PNG。服务器需运行 macOS 14 或以上版本并安装 Swift 命令行工具。首次调用可能需要编译模块，每次只运行一个任务。未检测到主体时返回 204。其他平台可使用浏览器中的 MediaPipe 人像分割和手工蒙版。模型随前端打包，无需外部识别服务。
 
 **端口分配**：
 - `:3000` - Vite 前端服务器（开发模式）

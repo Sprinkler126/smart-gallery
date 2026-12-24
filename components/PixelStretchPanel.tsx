@@ -1,337 +1,553 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Eye, EyeOff, Loader2, Shuffle, UserRoundCheck, X } from 'lucide-react';
-import { SelfieSegmentation } from '@mediapipe/selfie_segmentation';
-import { Photo } from '../types';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlignJustify, ArrowLeftToLine, Brush, Download, Eraser, Eye, EyeOff, Grid2X2,
+  Hand, Loader2, Minus, MousePointer2, Pentagon, Plus, Redo2, Scan, Shuffle, Undo2, UserRoundCheck, X,
+} from 'lucide-react';
+import type { Photo } from '../types';
+import {
+  boxBetween, clamp, editRects, edges, generateRects, horizontal, intersects, makeSeed, sampleRegion,
+  type Edge, type Mode, type Point, type StretchRect,
+} from './pixelStretch/layout';
+import {
+  canvasOf, context, makeMask, previewSize, readSamplingMask, renderEffect, trace,
+  type MaskEdit, type Settings, type Stroke,
+} from './pixelStretch/render';
+import { subjectMask } from './pixelStretch/subject';
+import './pixelStretch/panel.css';
 
-interface PixelStretchPanelProps { photos: Photo[]; initialPhotoId?: string; onClose: () => void; }
-type StretchEdge = 'left' | 'right' | 'top' | 'bottom';
-type EffectMode = 'background' | 'abstract';
-type Tool = 'select' | 'stretch' | 'mask-add' | 'mask-erase';
-interface CanvasPoint { x: number; y: number; }
-interface SelectionBox { x: number; y: number; w: number; h: number; }
-interface StretchRect { id: string; x: number; y: number; w: number; h: number; edge: StretchEdge; enabled: boolean; groupId?: string; }
-interface StretchStroke { id: string; start: CanvasPoint; end: CanvasPoint; twist: number; }
-interface DraftStroke { start: CanvasPoint; end: CanvasPoint; twist: number; }
-interface ContextMenuState { rectId: string; x: number; y: number; }
+interface Props { photos: Photo[]; initialPhotoId?: string; onClose: () => void }
+type Tool = 'sample' | 'select' | 'stroke' | 'add' | 'erase' | 'polygon' | 'pan';
+type View = 'effect' | 'original' | 'mask';
+type Drag =
+  | { type: 'sample' }
+  | { type: 'pan'; x: number; y: number }
+  | { type: 'select'; start: Point; end: Point }
+  | { type: 'stroke'; stroke: Stroke }
+  | { type: 'brush'; edit: Extract<MaskEdit, { width: number }> };
 
-const edges: StretchEdge[] = ['left', 'right', 'top', 'bottom'];
-const edgeLabels: Record<StretchEdge, string> = { left: '向左', right: '向右', top: '向上', bottom: '向下' };
-const minAverageSizePercent = 2;
-const maxAverageSizePercent = 30;
-const maxRectCount = 1600;
-const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-const normalizeUrl = (url?: string) => !url ? '' : (url.startsWith('http') || url.startsWith('/') ? url : `/photowall/${url.replace(/^\/+/, '')}`);
-const makeSeed = () => Math.random().toString(36).slice(2, 10);
+const styles = [
+  ['side', '单侧拉伸', ArrowLeftToLine],
+  ['full', '全幅条纹', AlignJustify],
+  ['blocks', '错落色块', Grid2X2],
+  ['abstract', '自由分块', Shuffle],
+] as const;
+const edgeLabels = { left: '向左', right: '向右', top: '向上', bottom: '向下' };
+const sourceLabels = { left: '左边', right: '右边', top: '上边', bottom: '下边' };
+const tips: Record<Tool, string> = {
+  sample: '在照片上拖动取样线，松开查看效果。切到原图可对准取色位置。',
+  select: '点选或框选色块，按住 Shift 可多选。右键可更改取样边。',
+  stroke: '从取样点拖出直线，拖动时滚动滚轮可旋转。',
+  add: '涂过的绿色区域会保留原图。切到「效果」检查边缘。',
+  erase: '擦掉多余的绿色区域，让背景条纹透出来。',
+  polygon: '沿主体轮廓依次点选，点回起点或按「闭合」完成。',
+  pan: '拖动画面查看局部，点放大倍数可复位。',
+};
+const isBlocks = (mode: Mode) => mode === 'blocks' || mode === 'abstract';
+const isMaskTool = (tool: Tool) => tool === 'add' || tool === 'erase' || tool === 'polygon';
 const safeFilename = (name: string) => name.trim().replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '-').slice(0, 80) || 'photo';
-const getPhotoSource = (photo: Photo) => normalizeUrl(photo.originalUrl || photo.url || photo.previewUrl || photo.thumbnail);
-const pickEdge = (random: () => number) => edges[Math.floor(random() * edges.length)];
+function getSource(photo: Photo) {
+  const url = photo.originalUrl || photo.url || photo.previewUrl || photo.thumbnail || '';
+  return /^(?:https?:|blob:|data:|\/|$)/.test(url) ? url : '/photowall/' + url;
+}
 
-const hashSeed = (seed: string) => {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) { hash ^= seed.charCodeAt(i); hash = Math.imul(hash, 16777619); }
-  return hash >>> 0;
-};
-const createRandom = (seed: string) => {
-  let state = hashSeed(seed) || 1;
-  return () => { state += 0x6D2B79F5; let t = state; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-};
-const getNormalizedBox = (start: CanvasPoint, current: CanvasPoint): SelectionBox => ({ x: Math.min(start.x, current.x), y: Math.min(start.y, current.y), w: Math.abs(current.x - start.x), h: Math.abs(current.y - start.y) });
-const rectIntersectsBox = (rect: StretchRect, box: SelectionBox) => rect.x < box.x + box.w && rect.x + rect.w > box.x && rect.y < box.y + box.h && rect.y + rect.h > box.y;
+function slider(label: string, value: number, change: (n: number) => void, min = 0, max = 100, unit = '%', step = 1) {
+  return <label className="ps-slider"><span>{label}<output>{value}{unit}</output></span>
+    <input type="range" aria-label={label} min={min} max={max} step={step} value={value}
+      onChange={event => change(event.target.valueAsNumber)} />
+  </label>;
+}
 
-const generateStretchRects = (width: number, height: number, averageSize: number, seed: string): StretchRect[] => {
-  const random = createRandom(seed);
-  const targetCount = clamp(Math.round((width * height) / (averageSize * averageSize)), 1, maxRectCount);
-  const minChunk = Math.max(8, Math.round(averageSize * 0.3));
-  let rects: Array<Omit<StretchRect, 'id' | 'edge' | 'enabled'>> = [{ x: 0, y: 0, w: width, h: height }];
-  while (rects.length < targetCount) {
-    const candidate = rects.map((rect, index) => ({ rect, index, area: rect.w * rect.h })).filter(item => item.rect.w >= minChunk * 2 || item.rect.h >= minChunk * 2).sort((a, b) => b.area - a.area)[0];
-    if (!candidate) break;
-    const { rect, index } = candidate;
-    let axis: 'x' | 'y' = rect.w > rect.h * 1.18 ? 'x' : rect.h > rect.w * 1.18 ? 'y' : (random() > .5 ? 'x' : 'y');
-    if (axis === 'x' && rect.w < minChunk * 2) axis = 'y';
-    if (axis === 'y' && rect.h < minChunk * 2) axis = 'x';
-    const span = axis === 'x' ? rect.w : rect.h;
-    if (span < minChunk * 2) break;
-    const cut = clamp(Math.round(span * (.35 + random() * .3)), minChunk, span - minChunk);
-    const next = axis === 'x' ? [{ x: rect.x, y: rect.y, w: cut, h: rect.h }, { x: rect.x + cut, y: rect.y, w: rect.w - cut, h: rect.h }] : [{ x: rect.x, y: rect.y, w: rect.w, h: cut }, { x: rect.x, y: rect.y + cut, w: rect.w, h: rect.h - cut }];
-    rects = [...rects.slice(0, index), ...next, ...rects.slice(index + 1)];
-  }
-  return rects.map((rect, index) => ({ ...rect, id: `${rect.x}-${rect.y}-${rect.w}-${rect.h}-${index}`, edge: pickEdge(random), enabled: true }));
-};
-
-const drawStretchRect = (ctx: CanvasRenderingContext2D, image: HTMLImageElement, rect: StretchRect) => {
-  if (!rect.enabled) return void ctx.drawImage(image, rect.x, rect.y, rect.w, rect.h, rect.x, rect.y, rect.w, rect.h);
-  if (rect.edge === 'left') return void ctx.drawImage(image, rect.x, rect.y, 1, rect.h, rect.x, rect.y, rect.w, rect.h);
-  if (rect.edge === 'right') return void ctx.drawImage(image, rect.x + rect.w - 1, rect.y, 1, rect.h, rect.x, rect.y, rect.w, rect.h);
-  if (rect.edge === 'top') return void ctx.drawImage(image, rect.x, rect.y, rect.w, 1, rect.x, rect.y, rect.w, rect.h);
-  ctx.drawImage(image, rect.x, rect.y + rect.h - 1, rect.w, 1, rect.x, rect.y, rect.w, rect.h);
-};
-
-const createCanvas = (width: number, height: number) => Object.assign(document.createElement('canvas'), { width, height });
-
-const drawEdgeStretch = (ctx: CanvasRenderingContext2D, image: HTMLImageElement, edge: StretchEdge, band: number, extent: number, strength: number, fade: number) => {
-  const { naturalWidth: width, naturalHeight: height } = image;
-  const distance = Math.max(1, Math.round((edge === 'left' || edge === 'right' ? width : height) * extent / 100));
-  const source = Math.max(1, Math.round(band));
-  const horizontal = edge === 'left' || edge === 'right';
-  const x = edge === 'right' ? width - distance : 0;
-  const y = edge === 'bottom' ? height - distance : 0;
-  const layer = createCanvas(width, height);
-  const layerCtx = layer.getContext('2d');
-  if (!layerCtx) return;
-  if (edge === 'left') layerCtx.drawImage(image, 0, 0, source, height, 0, 0, distance, height);
-  if (edge === 'right') layerCtx.drawImage(image, width - source, 0, source, height, width - distance, 0, distance, height);
-  if (edge === 'top') layerCtx.drawImage(image, 0, 0, width, source, 0, 0, width, distance);
-  if (edge === 'bottom') layerCtx.drawImage(image, 0, height - source, width, source, 0, height - distance, width, distance);
-  const gradient = horizontal ? layerCtx.createLinearGradient(edge === 'left' ? 0 : width, 0, edge === 'left' ? distance : width - distance, 0) : layerCtx.createLinearGradient(0, edge === 'top' ? 0 : height, 0, edge === 'top' ? distance : height - distance);
-  const fadeStop = clamp(fade / 100, .02, 1);
-  gradient.addColorStop(0, `rgba(0,0,0,${strength / 100})`);
-  gradient.addColorStop(fadeStop, 'rgba(0,0,0,0)');
-  layerCtx.globalCompositeOperation = 'destination-in';
-  layerCtx.fillStyle = gradient;
-  layerCtx.fillRect(x, y, horizontal ? distance : width, horizontal ? height : distance);
-  ctx.drawImage(layer, 0, 0);
-};
-
-const drawStroke = (ctx: CanvasRenderingContext2D, image: HTMLImageElement, stroke: DraftStroke | StretchStroke, width: number, strength: number, preview = false) => {
-  const dx = stroke.end.x - stroke.start.x;
-  const dy = stroke.end.y - stroke.start.y;
-  const length = Math.hypot(dx, dy);
-  if (length < 2) return;
-  const angle = Math.atan2(dy, dx) + stroke.twist;
-  const center = { x: (stroke.start.x + stroke.end.x) / 2, y: (stroke.start.y + stroke.end.y) / 2 };
-  const halfLength = length / 2;
-  const start = { x: center.x - Math.cos(angle) * halfLength, y: center.y - Math.sin(angle) * halfLength };
-  const end = { x: center.x + Math.cos(angle) * halfLength, y: center.y + Math.sin(angle) * halfLength };
-  const layer = createCanvas(image.naturalWidth, image.naturalHeight);
-  const layerCtx = layer.getContext('2d');
-  if (!layerCtx) return;
-  layerCtx.save();
-  layerCtx.translate(start.x, start.y);
-  layerCtx.rotate(angle);
-  layerCtx.drawImage(image, start.x - .5, start.y - width / 2, 1, width, 0, -width / 2, length, width);
-  const gradient = layerCtx.createLinearGradient(0, 0, length, 0);
-  gradient.addColorStop(0, `rgba(0,0,0,${strength / 100})`);
-  gradient.addColorStop(1, 'rgba(0,0,0,0)');
-  layerCtx.globalCompositeOperation = 'destination-in';
-  layerCtx.fillStyle = gradient;
-  layerCtx.fillRect(0, -width / 2, length, width);
-  layerCtx.restore();
-  ctx.drawImage(layer, 0, 0);
-  if (preview) {
-    ctx.save(); ctx.strokeStyle = '#d9aa4c'; ctx.lineWidth = Math.max(2, width / 28); ctx.setLineDash([10, 8]);
-    ctx.beginPath(); ctx.moveTo(start.x, start.y); ctx.lineTo(end.x, end.y); ctx.stroke(); ctx.restore();
-  }
-};
-
-const drawMaskedForeground = (ctx: CanvasRenderingContext2D, image: HTMLImageElement, mask: HTMLCanvasElement) => {
-  const foreground = createCanvas(image.naturalWidth, image.naturalHeight);
-  const foregroundCtx = foreground.getContext('2d');
-  if (!foregroundCtx) return;
-  foregroundCtx.drawImage(image, 0, 0);
-  foregroundCtx.globalCompositeOperation = 'destination-in';
-  foregroundCtx.drawImage(mask, 0, 0);
-  ctx.drawImage(foreground, 0, 0);
-};
-
-const PixelStretchPanel: React.FC<PixelStretchPanelProps> = ({ photos, initialPhotoId, onClose }) => {
-  const [selectedPhotoId, setSelectedPhotoId] = useState(initialPhotoId || photos[0]?.id || '');
-  const [mode, setMode] = useState<EffectMode>('background');
-  const [tool, setTool] = useState<Tool>('stretch');
-  const [direction, setDirection] = useState<StretchEdge>('left');
-  const [strength, setStrength] = useState(82);
-  const [fade, setFade] = useState(72);
-  const [sourceBand, setSourceBand] = useState(16);
-  const [extent, setExtent] = useState(34);
-  const [protectSubject, setProtectSubject] = useState(true);
-  const [showMask, setShowMask] = useState(false);
-  const [maskRevision, setMaskRevision] = useState(0);
-  const [brushSize, setBrushSize] = useState(96);
-  const [strokes, setStrokes] = useState<StretchStroke[]>([]);
-  const [draftStroke, setDraftStroke] = useState<DraftStroke | null>(null);
-  const [averageSizePercent, setAverageSizePercent] = useState(10);
-  const [seed, setSeed] = useState(makeSeed);
-  const [showGrid, setShowGrid] = useState(true);
-  const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
-  const [rects, setRects] = useState<StretchRect[]>([]);
-  const [selectedRectIds, setSelectedRectIds] = useState<Set<string>>(new Set());
-  const [dragSelection, setDragSelection] = useState<{ start: CanvasPoint; current: CanvasPoint } | null>(null);
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [segmenting, setSegmenting] = useState(false);
-  const [exporting, setExporting] = useState(false);
+const Editor: React.FC<{ photo: Photo; picker: React.ReactNode; onClose: () => void }> = ({ photo, picker, onClose }) => {
+  const [image, setImage] = useState<HTMLImageElement>();
   const [error, setError] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [segmenting, setSegmenting] = useState<'person' | 'subject' | null>(null);
+  const [mode, setMode] = useState<Mode>('side');
+  const [edge, setEdge] = useState<Edge>('left');
+  const [position, setPosition] = useState(45);
+  const [band, setBand] = useState(1);
+  const [strength, setStrength] = useState(100);
+  const [fade, setFade] = useState(0);
+  const [tool, setTool] = useState<Tool>('sample');
+  const [view, setView] = useState<View>('effect');
+  const [zoom, setZoom] = useState(1);
+  const [brush, setBrush] = useState(4);
+  const [protect, setProtect] = useState(true);
+  const [skipSubject, setSkipSubject] = useState(true);
+  const [edits, setEdits] = useState<MaskEdit[]>([]);
+  const [redo, setRedo] = useState<MaskEdit[]>([]);
+  const [polygon, setPolygon] = useState<Point[]>([]);
+  const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const [size, setSize] = useState(22);
+  const [seed, setSeed] = useState(makeSeed);
+  const [grid, setGrid] = useState(false);
+  const [customRects, setCustomRects] = useState<StretchRect[]>();
+  const [selection, setSelection] = useState(new Set<string>());
+  const [menu, setMenu] = useState<Point | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const imageRef = useRef<HTMLImageElement | null>(null);
-  const maskRef = useRef<HTMLCanvasElement | null>(null);
-  const maskDrawingRef = useRef(false);
-  const maskLastPointRef = useRef<CanvasPoint | null>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const busy = exporting || !!segmenting;
+  const blocks = isBlocks(mode);
+  const width = image?.naturalWidth ?? 0;
+  const height = image?.naturalHeight ?? 0;
+  const short = Math.min(width, height);
+  const brushWidth = Math.max(1, Math.round(short * brush / 100));
+  const preview = image ? previewSize(image) : { width: 1, height: 1 };
+  const generated = useMemo(() => blocks && width
+    ? generateRects(width, height, Math.max(2, short * size / 100), seed, mode === 'blocks') : [],
+  [blocks, width, height, short, size, seed, mode]);
+  const rects = customRects ?? generated;
+  const mask = useMemo(() => image && makeMask(image, preview.width, preview.height, edits),
+    [image, preview.width, preview.height, edits]);
+  const samplingMask = useMemo(() => image && protect && skipSubject ? readSamplingMask(mask, image) : null,
+    [image, mask, protect, skipSubject]);
+  const settings: Settings = { mode, edge, position, band, strength, fade, rects, strokes, samplingMask };
+  const source = getSource(photo);
 
-  const selectedPhoto = useMemo(() => photos.find(photo => photo.id === selectedPhotoId) || photos[0] || null, [photos, selectedPhotoId]);
-  const sourceUrl = selectedPhoto ? getPhotoSource(selectedPhoto) : '';
-  const activeSelectionBox = dragSelection ? getNormalizedBox(dragSelection.start, dragSelection.current) : null;
-  const selectedCount = selectedRectIds.size;
-  const contextRect = contextMenu ? rects.find(rect => rect.id === contextMenu.rectId) || null : null;
-  const averageSize = imageSize.width && imageSize.height
-    ? clamp(Math.round(Math.min(imageSize.width, imageSize.height) * averageSizePercent / 100), 8, Math.max(imageSize.width, imageSize.height))
-    : 0;
-
-  const render = useCallback((canvas: HTMLCanvasElement, includeGuides: boolean) => {
-    const image = imageRef.current;
-    const ctx = canvas.getContext('2d');
-    if (!image || !ctx) return;
-    if (canvas.width !== image.naturalWidth) canvas.width = image.naturalWidth;
-    if (canvas.height !== image.naturalHeight) canvas.height = image.naturalHeight;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (mode === 'abstract') {
-      rects.forEach(rect => drawStretchRect(ctx, image, rect));
-      if (includeGuides && showGrid) { ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,.34)'; rects.forEach(rect => ctx.strokeRect(rect.x + .5, rect.y + .5, rect.w - 1, rect.h - 1)); ctx.restore(); }
-      if (includeGuides && selectedRectIds.size) { ctx.save(); ctx.fillStyle = 'rgba(217,170,76,.16)'; ctx.strokeStyle = '#d9aa4c'; rects.forEach(rect => { if (selectedRectIds.has(rect.id)) { ctx.fillRect(rect.x, rect.y, rect.w, rect.h); ctx.strokeRect(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2); } }); ctx.restore(); }
-      if (includeGuides && activeSelectionBox) { ctx.save(); ctx.strokeStyle = 'white'; ctx.setLineDash([8, 6]); ctx.strokeRect(activeSelectionBox.x, activeSelectionBox.y, activeSelectionBox.w, activeSelectionBox.h); ctx.restore(); }
-      return;
-    }
-    ctx.drawImage(image, 0, 0);
-    drawEdgeStretch(ctx, image, direction, sourceBand, extent, strength, fade);
-    strokes.forEach(stroke => drawStroke(ctx, image, stroke, brushSize, strength));
-    if (draftStroke && includeGuides) drawStroke(ctx, image, draftStroke, brushSize, strength, true);
-    if (protectSubject && maskRef.current) drawMaskedForeground(ctx, image, maskRef.current);
-    if (includeGuides && showMask && maskRef.current) { ctx.save(); ctx.globalAlpha = .42; ctx.globalCompositeOperation = 'source-over'; ctx.drawImage(maskRef.current, 0, 0); ctx.restore(); }
-  }, [activeSelectionBox, brushSize, direction, draftStroke, extent, fade, mode, protectSubject, rects, selectedRectIds, showGrid, showMask, sourceBand, strength, strokes]);
-
-  useEffect(() => { if (!selectedPhoto && photos[0]) setSelectedPhotoId(photos[0].id); }, [photos, selectedPhoto]);
-  useEffect(() => { if (initialPhotoId) setSelectedPhotoId(initialPhotoId); }, [initialPhotoId]);
   useEffect(() => {
-    if (!sourceUrl) return;
-    let cancelled = false;
-    const image = new Image(); setLoading(true); setError('');
-    image.onload = () => { if (cancelled) return; imageRef.current = image; setImageSize({ width: image.naturalWidth, height: image.naturalHeight }); maskRef.current = createCanvas(image.naturalWidth, image.naturalHeight); setStrokes([]); setLoading(false); };
-    image.onerror = () => { if (!cancelled) { setError('图片加载失败，无法生成像素拉伸效果。'); setLoading(false); } };
-    image.src = sourceUrl;
-    return () => { cancelled = true; image.src = ''; };
-  }, [sourceUrl]);
-  useEffect(() => { if (imageSize.width) setRects(generateStretchRects(imageSize.width, imageSize.height, averageSize, seed)); }, [averageSize, imageSize.height, imageSize.width, seed]);
-  useEffect(() => { const canvas = canvasRef.current; if (canvas && imageSize.width) render(canvas, true); }, [imageSize, maskRevision, render]);
+    const img = new Image();
+    img.onload = () => setImage(img);
+    img.onerror = () => setError('无法加载这张照片，请换一张重试。');
+    if (/^https?:/.test(source)) img.crossOrigin = 'anonymous';
+    if (source) img.src = source;
+    else setError('这张照片没有可用的图片地址。');
+    return () => { img.onload = img.onerror = null; };
+  }, [source]);
 
-  const getCanvasPoint = useCallback((clientX: number, clientY: number): CanvasPoint | null => {
-    const canvas = canvasRef.current; if (!canvas) return null;
-    const bounds = canvas.getBoundingClientRect(); return { x: (clientX - bounds.left) * canvas.width / bounds.width, y: (clientY - bounds.top) * canvas.height / bounds.height };
-  }, []);
-  const findRectIdAt = useCallback((point: CanvasPoint) => rects.find(rect => point.x >= rect.x && point.x < rect.x + rect.w && point.y >= rect.y && point.y < rect.y + rect.h)?.id || '', [rects]);
-  const paintMask = useCallback((point: CanvasPoint, add: boolean) => {
-    const mask = maskRef.current; if (!mask) return;
-    const ctx = mask.getContext('2d'); if (!ctx) return;
-    const previous = maskLastPointRef.current;
-    ctx.save(); ctx.globalCompositeOperation = add ? 'source-over' : 'destination-out'; ctx.fillStyle = add ? '#00ff80' : '#000'; ctx.strokeStyle = ctx.fillStyle; ctx.lineCap = 'round'; ctx.lineWidth = brushSize;
-    if (previous) { ctx.beginPath(); ctx.moveTo(previous.x, previous.y); ctx.lineTo(point.x, point.y); ctx.stroke(); }
-    ctx.beginPath(); ctx.arc(point.x, point.y, brushSize / 2, 0, Math.PI * 2); ctx.fill(); ctx.restore();
-    maskLastPointRef.current = point;
-    setMaskRevision(value => value + 1);
-  }, [brushSize]);
-  const handleMouseDown = (event: React.MouseEvent<HTMLCanvasElement>) => {
-    if (event.button !== 0) return;
-    const point = getCanvasPoint(event.clientX, event.clientY); if (!point) return;
-    setError(''); setContextMenu(null);
-    if (mode === 'background') {
-      if (tool === 'stretch') { setDraftStroke({ start: point, end: point, twist: 0 }); return; }
-      maskDrawingRef.current = true; maskLastPointRef.current = null; paintMask(point, tool === 'mask-add'); return;
+  function chooseTool(next: Tool) {
+    setDrag(null);
+    setTool(next);
+    setMenu(null);
+    setError('');
+    if (next === 'pan') return;
+    if (isMaskTool(next)) setProtect(true);
+    setView(isMaskTool(next) ? 'mask' : 'effect');
+    if (next !== 'polygon') setPolygon([]);
+    if (next !== 'select') setSelection(new Set());
+  }
+
+  function resetLayout() {
+    setCustomRects(undefined);
+    setSelection(new Set());
+    setMenu(null);
+  }
+
+  function chooseMode(next: Mode) {
+    if (next !== mode) {
+      if (isBlocks(next)) {
+        setSize(next === 'blocks' ? 22 : 10);
+        setGrid(false);
+        resetLayout();
+      }
+      if (next === 'full' && mode !== 'side') setPosition(22);
+      setMode(next);
     }
-    setDragSelection({ start: point, current: point });
-  };
-  const handleMouseMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
-    const point = getCanvasPoint(event.clientX, event.clientY); if (!point) return;
-    if (mode === 'background') {
-      if (draftStroke) { setDraftStroke(value => value ? { ...value, end: point } : null); return; }
-      if (maskDrawingRef.current) paintMask(point, tool === 'mask-add'); return;
-    }
-    if (dragSelection) setDragSelection(value => value ? { ...value, current: point } : null);
-  };
-  const handleMouseUp = (event: React.MouseEvent<HTMLCanvasElement>) => {
-    const point = getCanvasPoint(event.clientX, event.clientY);
-    if (mode === 'background') {
-      if (draftStroke && point) { const next = { ...draftStroke, end: point, id: `stroke-${Date.now()}` }; if (Math.hypot(next.end.x - next.start.x, next.end.y - next.start.y) > 4) setStrokes(value => [...value, next]); setDraftStroke(null); }
-      maskDrawingRef.current = false; maskLastPointRef.current = null; return;
-    }
-    if (!dragSelection) return;
-    const box = point ? getNormalizedBox(dragSelection.start, point) : null; setDragSelection(null);
-    if (!box || box.w < 4 || box.h < 4) { if (point) { const id = findRectIdAt(point); setSelectedRectIds(id ? new Set([id]) : new Set()); } return; }
-    setSelectedRectIds(event.shiftKey ? previous => new Set([...previous, ...rects.filter(rect => rectIntersectsBox(rect, box)).map(rect => rect.id)]) : new Set(rects.filter(rect => rectIntersectsBox(rect, box)).map(rect => rect.id)));
-  };
-  const handleWheel = (event: React.WheelEvent<HTMLCanvasElement>) => {
-    if (mode !== 'background' || !draftStroke) return;
-    event.preventDefault(); setDraftStroke(value => value ? { ...value, twist: value.twist + (event.deltaY > 0 ? .08 : -.08) } : null);
-  };
-  const handleContextMenu = (event: React.MouseEvent<HTMLCanvasElement>) => {
-    if (mode !== 'abstract') return;
-    event.preventDefault();
-    const point = getCanvasPoint(event.clientX, event.clientY); if (!point) return;
-    const id = findRectIdAt(point); if (!id) return void setContextMenu(null);
-    setSelectedRectIds(value => value.has(id) ? value : new Set([...value, id]));
-    setContextMenu({ rectId: id, x: clamp(event.clientX, 12, window.innerWidth - 196), y: clamp(event.clientY, 12, window.innerHeight - 220) });
-  };
-  const setContextRectEdge = (edge: StretchEdge) => {
-    if (!contextRect) return;
-    setRects(value => value.map(rect => rect.id === contextRect.id || (contextRect.groupId && rect.groupId === contextRect.groupId) ? { ...rect, edge } : rect));
-    setContextMenu(null);
-  };
-  const runSegmentation = async () => {
-    const image = imageRef.current; const mask = maskRef.current;
-    if (!image || !mask) return;
-    setSegmenting(true); setError('');
-    let segmenter: SelfieSegmentation | null = null;
-    try {
-      segmenter = new SelfieSegmentation({ locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${file}` });
-      segmenter.setOptions({ modelSelection: image.naturalWidth > image.naturalHeight ? 1 : 0 });
-      await new Promise<void>((resolve, reject) => {
-        segmenter.onResults((result: { segmentationMask: CanvasImageSource }) => {
-          const ctx = mask.getContext('2d'); if (!ctx) return reject(new Error('无法创建主体遮罩。'));
-          ctx.clearRect(0, 0, mask.width, mask.height); ctx.drawImage(result.segmentationMask, 0, 0, mask.width, mask.height);
-          ctx.globalCompositeOperation = 'source-in'; ctx.fillStyle = '#00ff80'; ctx.fillRect(0, 0, mask.width, mask.height); ctx.globalCompositeOperation = 'source-over'; resolve();
+    chooseTool(isBlocks(next) ? 'select' : 'sample');
+  }
+
+  function commitEdit(edit: MaskEdit) {
+    setEdits(previous => [...previous, edit]);
+    setRedo([]);
+    setProtect(true);
+  }
+
+  function finishPolygon() {
+    if (polygon.length < 3) return;
+    commitEdit({ type: 'polygon', points: polygon });
+    setPolygon([]);
+    setView('effect');
+  }
+
+  function undoMask() {
+    if (polygon.length) return setPolygon(polygon.slice(0, -1));
+    if (!edits.length) return;
+    setRedo([...redo, edits[edits.length - 1]]);
+    setEdits(edits.slice(0, -1));
+  }
+
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      // The lightbox underneath also has global navigation and deletion shortcuts.
+      event.stopPropagation();
+      if (event.target instanceof HTMLInputElement && event.target.type === 'text') return;
+      if (event.key === 'Escape') {
+        if (menu) setMenu(null);
+        else if (polygon.length) setPolygon([]);
+        else if (!busy) onClose();
+      }
+      if (event.key === 'Enter' && polygon.length >= 3) {
+        event.preventDefault();
+        finishPolygon();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === 'z') {
+        event.preventDefault();
+        undoMask();
+      }
+    };
+    window.addEventListener('keydown', keydown, true);
+    return () => window.removeEventListener('keydown', keydown, true);
+  });
+
+  // Coalesce high-frequency pointer moves, and never draw editor guides into the export.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!image || !canvas) return;
+    const frame = requestAnimationFrame(() => {
+      const ctx = context(canvas);
+      const activeMask = drag?.type === 'brush'
+        ? makeMask(image, canvas.width, canvas.height, [...edits, drag.edit]) : mask;
+      if (view === 'effect') {
+        const current = drag?.type === 'stroke' ? { ...settings, strokes: [...strokes, drag.stroke] } : settings;
+        renderEffect(canvas, image, current, protect ? activeMask : null);
+      } else {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        if (view === 'mask' && activeMask) {
+          ctx.globalAlpha = .55;
+          ctx.drawImage(activeMask, 0, 0);
+          ctx.globalAlpha = 1;
+        }
+      }
+      ctx.save();
+      ctx.scale(canvas.width / width, canvas.height / height);
+      const unit = width / canvas.getBoundingClientRect().width;
+      ctx.lineWidth = unit;
+      ctx.strokeStyle = '#f9d673';
+      if (view === 'effect' && blocks && tool === 'select') {
+        for (const r of rects) {
+          const selected = selection.has(r.id);
+          if (selected) {
+            ctx.fillStyle = 'rgba(255,206,85,.18)';
+            ctx.fillRect(r.x, r.y, r.w, r.h);
+          }
+          ctx.strokeStyle = selected ? '#ffdb6a' : 'rgba(255,255,255,.4)';
+          if (selected || grid) ctx.strokeRect(r.x, r.y, r.w, r.h);
+        }
+        if (drag?.type === 'select') {
+          const b = boxBetween(drag.start, drag.end);
+          ctx.strokeStyle = 'white';
+          ctx.strokeRect(b.x, b.y, b.w, b.h);
+        }
+      }
+      if (tool === 'sample' && (view === 'original' || drag?.type === 'sample')) {
+        const { line } = sampleRegion(width, height, edge, position, band, mode === 'full');
+        trace(ctx, horizontal(edge) ? [{ x: line, y: 0 }, { x: line, y: height }] : [{ x: 0, y: line }, { x: width, y: line }]);
+        ctx.shadowColor = 'black';
+        ctx.shadowBlur = 3;
+        ctx.lineWidth = 2 * unit;
+        ctx.stroke();
+      }
+      if (polygon.length && view === 'mask') {
+        trace(ctx, polygon);
+        ctx.fillStyle = 'rgba(41,237,181,.35)';
+        ctx.fill();
+        ctx.stroke();
+        polygon.forEach(({ x, y }, i) => {
+          ctx.beginPath();
+          ctx.fillStyle = i ? 'white' : '#f9d673';
+          ctx.arc(x, y, unit * (i ? 3 : 5), 0, Math.PI * 2);
+          ctx.fill();
         });
-        segmenter.send({ image }).catch(reject);
-      });
-      setProtectSubject(true); setShowMask(true);
-    } catch (err) { setError((err as Error).message || '人像分割失败，请检查网络后重试。'); } finally { segmenter?.close(); setMaskRevision(value => value + 1); setSegmenting(false); }
-  };
-  const mergeSelectedRects = () => {
-    if (selectedCount < 2) return;
-    const selected = rects.filter(rect => selectedRectIds.has(rect.id));
-    const left = Math.min(...selected.map(rect => rect.x)); const top = Math.min(...selected.map(rect => rect.y)); const right = Math.max(...selected.map(rect => rect.x + rect.w)); const bottom = Math.max(...selected.map(rect => rect.y + rect.h));
-    const exactRectangle = selected.reduce((sum, rect) => sum + rect.w * rect.h, 0) === (right - left) * (bottom - top);
-    if (!exactRectangle) { const groupId = `group-${Date.now()}`; setRects(value => value.map(rect => selectedRectIds.has(rect.id) ? { ...rect, groupId } : rect)); setError('已组合并：保留不规则边界，不会把未选区域误合并。'); return; }
-    const random = createRandom(`${seed}-merge-${Date.now()}`); const merged: StretchRect = { id: `merge-${Date.now()}`, x: left, y: top, w: right - left, h: bottom - top, edge: pickEdge(random), enabled: selected.every(rect => rect.enabled) };
-    setRects(value => [...value.filter(rect => !selectedRectIds.has(rect.id)), merged]); setSelectedRectIds(new Set([merged.id]));
-  };
-  const splitSelectedRects = () => {
-    if (!selectedCount) return;
-    const random = createRandom(`${seed}-split-${Date.now()}`); const nextIds = new Set<string>(); let changed = false;
-    const next = rects.flatMap(rect => { if (!selectedRectIds.has(rect.id)) return [rect]; const axis = rect.w >= rect.h ? 'x' : 'y'; const span = axis === 'x' ? rect.w : rect.h; if (span < 16) return [rect]; const cut = clamp(Math.round(span / 2), 8, span - 8); const id = `${rect.id}-${Date.now()}-${random()}`; changed = true; const children = axis === 'x' ? [{ ...rect, id: `${id}-a`, w: cut, groupId: undefined }, { ...rect, id: `${id}-b`, x: rect.x + cut, w: rect.w - cut, groupId: undefined }] : [{ ...rect, id: `${id}-a`, h: cut, groupId: undefined }, { ...rect, id: `${id}-b`, y: rect.y + cut, h: rect.h - cut, groupId: undefined }]; children.forEach(child => nextIds.add(child.id)); return children; });
-    if (changed) { setRects(next); setSelectedRectIds(nextIds); }
-  };
-  const exportPng = async () => {
-    const image = imageRef.current; if (!image || !selectedPhoto) return;
-    setExporting(true); try { const output = createCanvas(image.naturalWidth, image.naturalHeight); render(output, false); const blob = await new Promise<Blob | null>(resolve => output.toBlob(resolve, 'image/png')); if (!blob) throw new Error('导出 PNG 失败。'); const url = URL.createObjectURL(blob); const link = Object.assign(document.createElement('a'), { href: url, download: `pixel-stretch-${safeFilename(selectedPhoto.title || selectedPhoto.id)}.png` }); link.click(); URL.revokeObjectURL(url); } catch (err) { setError((err as Error).message); } finally { setExporting(false); }
+      }
+      ctx.restore();
+    });
+    return () => cancelAnimationFrame(frame);
+  });
+
+  function pointAt(event: React.MouseEvent<HTMLCanvasElement>): Point {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return {
+      x: clamp((event.clientX - bounds.left) / bounds.width * width, 0, width - 1),
+      y: clamp((event.clientY - bounds.top) / bounds.height * height, 0, height - 1),
+    };
+  }
+
+  function sample(point: Point) {
+    const ratio = horizontal(edge) ? point.x / Math.max(1, width - 1) : point.y / Math.max(1, height - 1);
+    setPosition(Math.round(1000 * ratio) / 10);
+  }
+
+  function selectBlocks(start: Point, end: Point, additive: boolean, rightClick = false) {
+    const box = boxBetween(start, end);
+    const hits = rects.filter(r => box.w < 1 || box.h < 1
+      ? end.x >= r.x && end.x < r.x + r.w && end.y >= r.y && end.y < r.y + r.h
+      : intersects(r, box));
+    const groups = new Set(hits.map(r => r.groupId).filter(Boolean));
+    const ids = rects.filter(r => hits.includes(r) || (r.groupId && groups.has(r.groupId))).map(r => r.id);
+    if (rightClick && ids.every(id => selection.has(id))) return;
+    setSelection(new Set(additive ? [...selection, ...ids] : ids));
+  }
+
+  function pointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (!event.isPrimary || event.button !== 0 || busy) return;
+    const point = pointAt(event);
+    const stage = stageRef.current!;
+    setMenu(null);
+    setError('');
+    event.currentTarget.setPointerCapture(event.pointerId);
+    if (tool === 'pan') {
+      setDrag({ type: 'pan', x: stage.scrollLeft + event.clientX, y: stage.scrollTop + event.clientY });
+    } else if (tool === 'sample') {
+      setDrag({ type: 'sample' });
+      sample(point);
+    } else if (tool === 'select') {
+      setView('effect');
+      setDrag({ type: 'select', start: point, end: point });
+    } else if (tool === 'stroke') {
+      setView('effect');
+      setDrag({ type: 'stroke', stroke: { start: point, end: point, width: brushWidth, twist: 0 } });
+    } else {
+      setProtect(true);
+      setView('mask');
+      if (tool === 'polygon') {
+        const radius = 12 * width / event.currentTarget.getBoundingClientRect().width;
+        if (polygon.length >= 3 && Math.hypot(polygon[0].x - point.x, polygon[0].y - point.y) <= radius) finishPolygon();
+        else setPolygon([...polygon, point]);
+      } else {
+        setDrag({ type: 'brush', edit: { type: tool, width: brushWidth, points: [point] } });
+      }
+    }
+  }
+
+  function pointerUpdate(event: React.PointerEvent<HTMLCanvasElement>, done: boolean) {
+    if (!event.isPrimary || !drag) return;
+    const point = pointAt(event);
+    if (drag.type === 'sample') {
+      sample(point);
+      if (done) setView('effect');
+    } else if (drag.type === 'pan') {
+      stageRef.current?.scrollTo(drag.x - event.clientX, drag.y - event.clientY);
+    } else if (drag.type === 'select') {
+      if (done) selectBlocks(drag.start, point, event.shiftKey);
+      else setDrag({ ...drag, end: point });
+    } else if (drag.type === 'stroke') {
+      const stroke = { ...drag.stroke, end: point };
+      if (!done) setDrag({ type: 'stroke', stroke });
+      else if (Math.hypot(point.x - stroke.start.x, point.y - stroke.start.y) >= 1) setStrokes([...strokes, stroke]);
+    } else {
+      const { points } = drag.edit;
+      const last = points[points.length - 1];
+      const edit = point.x === last.x && point.y === last.y ? drag.edit : { ...drag.edit, points: [...points, point] };
+      if (done) commitEdit(edit);
+      else setDrag({ type: 'brush', edit });
+    }
+    if (done) setDrag(null);
+  }
+
+  async function detect(kind: 'person' | 'subject') {
+    if (!image) return;
+    setSegmenting(kind);
+    setError('');
+    try {
+      const result = kind === 'subject'
+        ? await subjectMask(photo.id, source)
+        : await (await import('./pixelStretch/portrait')).portraitMask(image);
+      if (!result) return setError(kind === 'subject'
+        ? '没有识别出明显的前景。试试人像识别或多边形选取。'
+        : '没找到清晰人像。远处人物可以放大后用保护笔涂选。');
+      commitEdit({ type: 'auto', mask: result });
+      chooseTool('add');
+      setView('effect');
+    } catch (cause) {
+      setError(kind === 'subject' && cause instanceof Error ? cause.message : '识别失败，可用保护笔或多边形手动选取。');
+    } finally {
+      setSegmenting(null);
+    }
+  }
+
+  async function exportPng() {
+    if (!image) return;
+    setExporting(true);
+    setError('');
+    try {
+      const output = canvasOf(width, height);
+      const fullMask = protect ? makeMask(image, width, height, edits) : null;
+      renderEffect(output, image, settings, fullMask);
+      if (fullMask) fullMask.width = 0;
+      const blob = await new Promise<Blob | null>(resolve => output.toBlob(resolve, 'image/png'));
+      output.width = 0;
+      if (!blob) throw new Error('无法生成 PNG，请检查浏览器可用内存。');
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'pixel-stretch-' + safeFilename(photo.title || photo.id) + '.png';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function updateSelection(changes: Partial<StretchRect>) {
+    setCustomRects(rects.map(r => selection.has(r.id) ? { ...r, ...changes } : r));
+    setMenu(null);
+  }
+  const edgeOptions = edges.map(side => <button key={side} onClick={() => updateSelection({ edge: side })}>{sourceLabels[side]}</button>);
+  const toolButton = (id: Tool, label: string, icon: React.ReactNode) =>
+    <button aria-pressed={tool === id} onClick={() => chooseTool(id)}>{icon}{label}</button>;
+  const changeZoom = (next: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const ratio = next / zoom;
+    const x = (stage.scrollLeft + stage.clientWidth / 2) * ratio - stage.clientWidth / 2;
+    const y = (stage.scrollTop + stage.clientHeight / 2) * ratio - stage.clientHeight / 2;
+    setZoom(next);
+    requestAnimationFrame(() => stage.scrollTo(x, y));
+    if (next === 1 && tool === 'pan') chooseTool(blocks ? 'select' : 'sample');
   };
 
-  const control = (label: string, value: number, onChange: (value: number) => void, min: number, max: number, suffix = '%') => <label className="block"><span className="mb-1 flex justify-between text-xs text-gray-300"><span>{label}</span><span className="text-gold">{value}{suffix}</span></span><input type="range" min={min} max={max} value={value} onChange={event => onChange(Number(event.target.value))} className="w-full accent-gold" /></label>;
+  return <>
+    <header>
+      <h2>像素拉伸</h2>{picker}
+      <button className="ps-export" onClick={exportPng} disabled={!image || busy || !!polygon.length}>
+        {exporting ? <Loader2 className="ps-spin"/> : <Download/>} 导出 PNG
+      </button>
+      <button aria-label="关闭" onClick={onClose}><X/></button>
+    </header>
+    <div className="ps-body">
+      <div className="ps-work">
+        <div className="ps-bar">
+          <div className="ps-row">
+            {(['effect', 'original', 'mask'] as const).map((v, i) =>
+              <button key={v} aria-pressed={v === view} onClick={() => setView(v)}>{['效果', '原图', '蒙版'][i]}</button>)}
+          </div>
+          <div className="ps-row">
+            {zoom > 1 && <button aria-label="移动画面" aria-pressed={tool === 'pan'} onClick={() => chooseTool('pan')}><Hand/></button>}
+            <button aria-label="缩小" disabled={zoom === 1} onClick={() => changeZoom(zoom / 2)}><Minus/></button>
+            <button title="适应窗口" onClick={() => changeZoom(1)}>{zoom === 1 ? '适应' : zoom + '×'}</button>
+            <button aria-label="放大" disabled={zoom === 8} onClick={() => changeZoom(zoom * 2)}><Plus/></button>
+          </div>
+        </div>
+        <div className="ps-stage" ref={stageRef}>
+          {image ? <canvas ref={canvasRef} width={preview.width} height={preview.height}
+            style={{ width: 'min(' + zoom * 100 + 'cqw, ' + zoom * 100 * width / height + 'cqh)', cursor: tool === 'pan' ? 'grab' : 'crosshair' }}
+            onPointerDown={pointerDown} onPointerMove={event => pointerUpdate(event, false)}
+            onPointerUp={event => pointerUpdate(event, true)} onPointerCancel={() => setDrag(null)}
+            onWheel={event => {
+              if (drag?.type !== 'stroke') return;
+              setDrag({ type: 'stroke', stroke: { ...drag.stroke, twist: drag.stroke.twist + Math.sign(event.deltaY) * .05 } });
+            }}
+            onContextMenu={event => {
+              event.preventDefault();
+              if (tool !== 'select') return;
+              const point = pointAt(event);
+              selectBlocks(point, point, false, true);
+              setMenu({ x: clamp(event.clientX, 8, window.innerWidth - 190), y: clamp(event.clientY, 8, window.innerHeight - 115) });
+            }} /> : !error && <Loader2 className="ps-spin" />}
+        </div>
+        <div className="ps-tip" role="status">{error || (segmenting ? '正在生成主体蒙版，首次使用可能需要一些时间…' : tips[tool])}</div>
+      </div>
+      <aside>
+        <section>
+          <div className="ps-label">拉伸方式 {image && <small>{width} × {height}</small>}</div>
+          <div className="ps-grid">{styles.map(([key, name, Icon]) =>
+            <button key={key} aria-pressed={mode === key} onClick={() => chooseMode(key)}><Icon/>{name}</button>
+          )}</div>
+          {blocks ? <>
+            {slider('色块大小', size, n => { setSize(n); resetLayout(); chooseTool('select'); }, 2, 40)}
+            <div className="ps-row">
+              <button onClick={() => { resetLayout(); setSeed(makeSeed()); chooseTool('select'); }}><Shuffle/>换一组</button>
+              <button aria-pressed={grid} onClick={() => { setGrid(!grid); chooseTool('select'); }}>辅助线</button>
+              {toolButton('select', '框选', <MousePointer2/>)}
+            </div>
+          </> : <>
+            <div className="ps-row">
+              {mode === 'side' ? edges.map(side =>
+                <button key={side} aria-pressed={edge === side} onClick={() => { setEdge(side); chooseTool('sample'); }}>{edgeLabels[side]}</button>
+              ) : (['left', 'top'] as const).map(side =>
+                <button key={side} aria-pressed={horizontal(edge) === horizontal(side)} onClick={() => { setEdge(side); chooseTool('sample'); }}>{side === 'left' ? '横向' : '纵向'}</button>
+              )}
+            </div>
+            {slider(horizontal(edge) ? '取样线 · 距左' : '取样线 · 距顶', position, n => {
+              setPosition(n); chooseTool('sample');
+            }, 0, 100, '%', .1)}
+          </>}
+          {slider('拉伸强度', strength, n => { setStrength(n); setView('effect'); })}
+        </section>
+        <section>
+          <div className="ps-label">保护主体
+            <button disabled={!edits.length} aria-pressed={protect && !!edits.length} onClick={() => { setProtect(!protect); setView('effect'); }}>
+              {protect && edits.length ? <Eye/> : <EyeOff/>}{!edits.length ? '未选取' : protect ? '已开启' : '已关闭'}
+            </button>
+          </div>
+          <div className="ps-row">
+            <button disabled={busy || !image || !!polygon.length} onClick={() => detect('subject')}>
+              {segmenting === 'subject' ? <Loader2 className="ps-spin"/> : <Scan/>}
+              {segmenting === 'subject' ? '提取中…' : '自动提取主体'}
+            </button>
+            <button disabled={busy || !image || !!polygon.length} onClick={() => detect('person')}>
+              {segmenting === 'person' ? <Loader2 className="ps-spin"/> : <UserRoundCheck/>}
+              {segmenting === 'person' ? '识别中…' : '自动识别人像'}
+            </button>
+          </div>
+          <div className="ps-row">
+            {toolButton('add', '保护笔', <Brush/>)}
+            {toolButton('erase', '擦除', <Eraser/>)}
+            {toolButton('polygon', '多边形', <Pentagon/>)}
+          </div>
+          <div className="ps-row">
+            <button aria-label="撤销保护" onClick={undoMask} disabled={!edits.length && !polygon.length}><Undo2/>撤销</button>
+            <button aria-label="重做保护" disabled={!redo.length || !!polygon.length} onClick={() => {
+              setEdits([...edits, redo[redo.length - 1]]); setRedo(redo.slice(0, -1)); setProtect(true);
+            }}><Redo2/>重做</button>
+          </div>
+          {polygon.length > 0 && <div className="ps-row">
+            <button onClick={() => setPolygon([])}>取消选点</button>
+            <button disabled={polygon.length < 3} onClick={finishPolygon}>闭合（{polygon.length} 点）</button>
+          </div>}
+          {(tool === 'add' || tool === 'erase' || tool === 'stroke') && slider('笔宽 · 短边占比', brush, setBrush, .2, 30, '%', .2)}
+          {edits.length > 0 && protect && <label className="ps-skip">
+            <input type="checkbox" checked={skipSubject} onChange={e => { setSkipSubject(e.target.checked); setView('effect'); }}/>
+            背景取样避开主体
+          </label>}
+          {edits.length > 0 && <button className="ps-clear" onClick={() => {
+            setEdits([]); setRedo([]); setPolygon([]); setView('effect');
+          }}>清空保护</button>}
+        </section>
+        {blocks ? <section>
+          <div className="ps-label">已选 {selection.size} 块<button onClick={() => setSelection(new Set())}>取消选择</button></div>
+          <fieldset disabled={!selection.size}>
+            <div className="ps-row">{edgeOptions}</div>
+            <div className="ps-row">
+              <button onClick={() => updateSelection({ enabled: false })}>保留原图</button>
+              <button onClick={() => updateSelection({ enabled: true })}>拉伸</button>
+              {(['split', 'merge'] as const).map(action =>
+                <button key={action} disabled={action === 'merge' && selection.size < 2} onClick={() => {
+                  setCustomRects(editRects(rects, selection, action)); setSelection(new Set());
+                }}>{action === 'split' ? '拆分' : '合并'}</button>
+              )}
+            </div>
+          </fieldset>
+          <label className="ps-seed">随机种子<input type="text" value={seed} onChange={e => { resetLayout(); setSeed(e.target.value); }} /></label>
+        </section> : <section>
+          <div className="ps-row">
+            {toolButton('sample', '取样线', <MousePointer2/>)}
+            {toolButton('stroke', '直线拉伸', <Minus/>)}
+          </div>
+          {strokes.length > 0 && <div className="ps-row">
+            <button onClick={() => setStrokes(strokes.slice(0, -1))}>撤销直线</button>
+            <button onClick={() => setStrokes([])}>清空直线</button>
+          </div>}
+          {slider('取样宽度', band, n => { setBand(n); setView('effect'); }, 1, 80, ' px')}
+          {mode === 'side' && slider('边界渐隐', fade, n => { setFade(n); setView('effect'); })}
+        </section>}
+      </aside>
+    </div>
+    {menu && <div className="ps-menu" style={{ left: menu.x, top: menu.y }}>取样边<div className="ps-grid">{edgeOptions}</div></div>}
+  </>;
+}
 
-  return <div className="fixed inset-0 z-[70] flex flex-col bg-obsidian/95 text-white backdrop-blur-md">
-    <div className="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-4 md:px-6"><div><p className="text-xs uppercase tracking-[.24em] text-gold">Pixel Stretch</p><h2 className="text-xl font-serif md:text-2xl">像素拉伸</h2></div><button onClick={onClose} className="rounded-full bg-white/5 p-2 text-gray-300 hover:bg-white/10" aria-label="关闭"><X size={22} /></button></div>
-    <div className="grid min-h-0 flex-1 grid-cols-1 xl:grid-cols-[340px_minmax(0,1fr)]"><aside className="border-b border-white/10 bg-black/20 p-4 xl:overflow-y-auto xl:border-b-0 xl:border-r"><div className="space-y-4">
-      <label className="block"><span className="mb-2 block text-sm text-gray-200">照片</span><select value={selectedPhoto?.id || ''} onChange={event => setSelectedPhotoId(event.target.value)} className="h-10 w-full rounded border border-white/10 bg-charcoal px-3 text-sm">{photos.map(photo => <option key={photo.id} value={photo.id}>{photo.title}</option>)}</select></label>
-      <div className="grid grid-cols-2 gap-2"><button onClick={() => setMode('background')} className={`h-10 rounded text-sm ${mode === 'background' ? 'bg-gold text-obsidian' : 'bg-white/5 text-gray-300'}`}>背景拉伸</button><button onClick={() => setMode('abstract')} className={`h-10 rounded text-sm ${mode === 'abstract' ? 'bg-gold text-obsidian' : 'bg-white/5 text-gray-300'}`}>抽象分块</button></div>
-      {mode === 'background' ? <>
-        <div className="rounded border border-white/10 bg-white/[.03] p-3"><p className="mb-2 text-sm text-gray-200">全局背景拉伸</p><div className="grid grid-cols-4 gap-1">{edges.map(edge => <button key={edge} onClick={() => setDirection(edge)} className={`h-9 rounded text-xs ${direction === edge ? 'bg-gold text-obsidian' : 'bg-white/5 text-gray-300'}`}>{edgeLabels[edge]}</button>)}</div><div className="mt-3 space-y-2">{control('拉伸强度', strength, setStrength, 0, 100)}{control('渐隐距离', fade, setFade, 1, 100)}{control('拉伸范围', extent, setExtent, 0, 100)}{control('边缘取样带', sourceBand, setSourceBand, 1, 80, 'px')}</div></div>
-        <div className="rounded border border-white/10 bg-white/[.03] p-3"><p className="mb-2 text-sm text-gray-200">直线拉伸画笔</p><div className="grid grid-cols-3 gap-1"><button onClick={() => setTool('stretch')} className={`h-9 rounded text-xs ${tool === 'stretch' ? 'bg-gold text-obsidian' : 'bg-white/5'}`}>拉伸</button><button onClick={() => setTool('mask-add')} className={`h-9 rounded text-xs ${tool === 'mask-add' ? 'bg-gold text-obsidian' : 'bg-white/5'}`}>保护画笔</button><button onClick={() => setTool('mask-erase')} className={`h-9 rounded text-xs ${tool === 'mask-erase' ? 'bg-gold text-obsidian' : 'bg-white/5'}`}>擦除保护</button></div><div className="mt-3">{control('画笔宽度', brushSize, setBrushSize, 12, 360, 'px')}</div><p className="mt-2 text-xs leading-relaxed text-gray-500">拉伸工具：从像素起点拖出直线；拖动中滚轮可扭转方向。保护画笔可修正人像遮罩。</p><button onClick={() => setStrokes([])} disabled={!strokes.length} className="mt-2 h-8 w-full rounded bg-white/5 text-xs text-gray-300 disabled:opacity-40">清除直线拉伸</button></div>
-        <div className="rounded border border-white/10 bg-white/[.03] p-3"><div className="flex items-center justify-between"><span className="text-sm text-gray-200">保护主体</span><button onClick={() => setProtectSubject(value => !value)} className={`rounded px-2 py-1 text-xs ${protectSubject ? 'bg-gold text-obsidian' : 'bg-white/5 text-gray-300'}`}>{protectSubject ? '已开启' : '已关闭'}</button></div><button onClick={runSegmentation} disabled={segmenting || loading} className="mt-2 flex h-9 w-full items-center justify-center gap-2 rounded bg-white/5 text-sm hover:bg-white/10 disabled:opacity-40">{segmenting ? <Loader2 size={15} className="animate-spin" /> : <UserRoundCheck size={15} />} {segmenting ? '正在识别人像…' : '自动识别人像'}</button><button onClick={() => setShowMask(value => !value)} className="mt-2 h-8 w-full rounded bg-white/5 text-xs text-gray-300">{showMask ? '关闭遮罩预览' : '显示遮罩预览'}</button></div>
-      </> : <>
-        {control('平均矩形大小', averageSizePercent, setAverageSizePercent, minAverageSizePercent, maxAverageSizePercent)}<p className="-mt-3 text-xs text-gray-500">按图片短边计算，当前约 {averageSize}px。</p><label className="block"><span className="mb-1 block text-xs text-gray-300">随机种子</span><div className="flex gap-2"><input value={seed} onChange={event => setSeed(event.target.value)} className="min-w-0 flex-1 rounded border border-white/10 bg-charcoal px-2 text-sm"/><button onClick={() => setSeed(makeSeed())} className="rounded bg-white/5 p-2"><Shuffle size={15}/></button></div></label><button onClick={() => setShowGrid(value => !value)} className="flex h-9 w-full items-center justify-center gap-2 rounded bg-white/5 text-sm">{showGrid ? <EyeOff size={15}/> : <Eye size={15}/>} {showGrid ? '关闭辅助线' : '显示辅助线'}</button>
-        <div className="rounded border border-white/10 bg-white/[.03] p-3"><div className="mb-2 flex justify-between text-sm"><span>选区编辑</span><span className="text-gold">{selectedCount} 块</span></div><div className="grid grid-cols-2 gap-2"><button onClick={() => setRects(value => value.map(rect => selectedRectIds.has(rect.id) ? { ...rect, enabled: true } : rect))} disabled={!selectedCount} className="h-9 rounded bg-white/5 text-xs disabled:opacity-40">全部拉伸</button><button onClick={() => setRects(value => value.map(rect => selectedRectIds.has(rect.id) ? { ...rect, enabled: false } : rect))} disabled={!selectedCount} className="h-9 rounded bg-white/5 text-xs disabled:opacity-40">取消拉伸</button><button onClick={splitSelectedRects} disabled={!selectedCount} className="h-9 rounded bg-white/5 text-xs disabled:opacity-40">再次分割</button><button onClick={mergeSelectedRects} disabled={selectedCount < 2} className="h-9 rounded bg-white/5 text-xs disabled:opacity-40">合并/组合并</button></div><p className="mt-2 text-xs text-gray-500">不规则选区将组合并，保留其真实边界。</p></div>
-      </>}
-      <button onClick={exportPng} disabled={loading || exporting || !imageSize.width} className="flex h-11 w-full items-center justify-center gap-2 rounded bg-gold text-sm font-medium text-obsidian disabled:opacity-40">{exporting ? <Loader2 size={17} className="animate-spin" /> : <Download size={17}/>} 导出 PNG</button>
-      {error && <div className="rounded border border-red-500/30 bg-red-500/10 p-2 text-xs leading-relaxed text-red-200">{error}</div>}
-    </div></aside><main className="min-h-0 overflow-auto p-4 md:p-6">{loading ? <div className="flex h-full min-h-[420px] items-center justify-center text-gray-400"><Loader2 className="mr-2 animate-spin"/>正在加载图片…</div> : <div className="mx-auto flex min-h-full max-w-6xl items-center justify-center"><canvas ref={canvasRef} onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp} onMouseLeave={() => { setDraftStroke(null); maskDrawingRef.current = false; maskLastPointRef.current = null; setDragSelection(null); }} onWheel={handleWheel} onContextMenu={handleContextMenu} className="block max-h-[calc(100svh-8rem)] max-w-full cursor-crosshair select-none bg-black shadow-2xl"/></div>}</main></div>
-    {contextMenu && contextRect && <div className="fixed z-[90] w-48 overflow-hidden rounded border border-white/10 bg-charcoal/95 shadow-2xl" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={event => event.preventDefault()}><p className="border-b border-white/10 px-3 py-2 text-xs text-gray-400">拉伸来源方向{contextRect.groupId ? '（组合并）' : ''}</p><div className="grid grid-cols-2 gap-1 p-2">{edges.map(edge => <button key={edge} onClick={() => setContextRectEdge(edge)} className={`h-8 rounded text-xs ${contextRect.edge === edge ? 'bg-gold text-obsidian' : 'bg-white/5 text-gray-200'}`}>{edgeLabels[edge]}</button>)}</div></div>}
+export default function PixelStretchPanel({ photos, initialPhotoId, onClose }: Props) {
+  const [id, setId] = useState(initialPhotoId);
+  const photo = photos.find(item => item.id === id) ?? photos[0];
+  const picker = useMemo(() =>
+    <select aria-label="照片" value={photo?.id} onChange={event => setId(event.target.value)}>
+      {photos.map(item => <option key={item.id} value={item.id}>{item.title || item.id}</option>)}
+    </select>, [photos, photo?.id]);
+  return <div className="ps-panel" role="dialog" aria-modal="true" aria-label="像素拉伸">
+    {photo ? <Editor key={getSource(photo)} photo={photo} picker={picker} onClose={onClose} /> :
+      <button onClick={onClose}>暂无可用照片，关闭</button>}
   </div>;
-};
-
-export default PixelStretchPanel;
+}
