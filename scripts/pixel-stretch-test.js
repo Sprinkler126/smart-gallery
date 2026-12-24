@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { editRects, generateRects, sampleRegion } from '../components/pixelStretch/layout.ts';
+import { editRects, generateRects, sampleRegion, scaleRect } from '../components/pixelStretch/layout.ts';
 
 test('horizontal streaks repeat exactly the selected column, including for odd widths', () => {
   const { source, target } = sampleRegion(101, 200, 'left', 35, 1, true);
@@ -55,4 +55,9 @@ test('irregular selections preserve gaps when grouped', () => {
   assert.equal(grouped[2].groupId, grouped[0].groupId);
   assert.equal(grouped[1].groupId, undefined);
   checkTiling(grouped, 3, 1);
+});
+
+test('non-integer preview to original scaling preserves shared block edges', () => {
+  const rects = generateRects(211, 309, 26, 'full-size', true);
+  checkTiling(rects.map(rect => scaleRect(rect, 831 / 211, 1218 / 309)), 831, 1218);
 });

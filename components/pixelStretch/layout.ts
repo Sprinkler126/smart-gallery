@@ -19,7 +19,7 @@ export const boxBetween = (a: Point, b: Point): Box => ({
 export const intersects = (a: Box, b: Box) =>
   a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-// All geometry lives in original pixels, independent of preview resolution.
+// Geometry uses the source image dimensions, independent of the on-screen canvas.
 export function sampleRegion(width: number, height: number, edge: Edge, position: number, band: number, full: boolean) {
   const across = horizontal(edge);
   const span = across ? width : height;
@@ -105,4 +105,15 @@ export function editRects(rects: StretchRect[], ids: Set<string>, action: 'split
   return [...rects.filter(r => !ids.has(r.id)), {
     x, y, w, h, id, edge: selected[0].edge, enabled: selected.every(r => r.enabled),
   }];
+}
+
+// Round shared boundaries once so adjacent blocks still meet on the original.
+export function scaleRect(rect: StretchRect, sx: number, sy: number): StretchRect {
+  const x = Math.round(rect.x * sx);
+  const y = Math.round(rect.y * sy);
+  return {
+    ...rect, x, y,
+    w: Math.round((rect.x + rect.w) * sx) - x,
+    h: Math.round((rect.y + rect.h) * sy) - y,
+  };
 }

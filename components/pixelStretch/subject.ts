@@ -3,7 +3,8 @@ import { canvasOf, context } from './render';
 export async function subjectMask(id: string, source: string) {
   const base = import.meta.env.VITE_API_URL || '/photowall/api';
   const params = new URL(source, window.location.href).searchParams;
-  const response = await fetch(base + '/subject-mask/' + encodeURIComponent(id) + '?v=' + encodeURIComponent(params.get('v') || ''));
+  const url = base + '/subject-mask/' + encodeURIComponent(id) + '?v=' + encodeURIComponent(params.get('v') || '');
+  const response = await fetch(url, { signal: AbortSignal.timeout(100000) });
   if (response.status === 204) return null;
   if (response.status === 429) throw new Error('另一张照片正在提取主体，请稍后重试。');
   if (!response.ok || !response.headers.get('content-type')?.includes('image/png')) {

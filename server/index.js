@@ -252,9 +252,10 @@ if (await fs.pathExists(distPath)) {
   
   // SPA fallback for /photowall/*
   app.get('/photowall/*', (req, res) => {
-    if (!req.path.startsWith('/photowall/api')) {
-      res.sendFile(path.join(distPath, 'index.html'));
+    if (req.path.startsWith('/photowall/api/')) {
+      return res.status(404).json({ success: false, error: 'Unknown API endpoint' });
     }
+    res.sendFile(path.join(distPath, 'index.html'));
   });
 }
 

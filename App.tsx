@@ -140,7 +140,13 @@ const App: React.FC = () => {
   const [showAIAnalysis, setShowAIAnalysis] = useState(false);
   const [aiAnalysisPhoto, setAiAnalysisPhoto] = useState<Photo | undefined>(undefined);
   const [showCreativePanel, setShowCreativePanel] = useState(false);
-  const [pixelStretchPhotoId, setPixelStretchPhotoId] = useState<string | null>(null);
+  // The gallery clears and repaginates its results on every realtime refresh.
+  // Keep the editor's photo choices stable until the user closes the panel.
+  const [stretchSession, setStretchSession] = useState<{ photos: Photo[]; initialPhotoId: string } | null>(null);
+  const openPixelStretch = (photo: Photo) => setStretchSession({
+    photos: photos.some(item => item.id === photo.id) ? photos : [photo, ...photos],
+    initialPhotoId: photo.id,
+  });
   const [exifFramePhoto, setExifFramePhoto] = useState<Photo | undefined>(undefined);
   const [isAdmin, setIsAdmin] = useState(false);
   const [showLogin, setShowLogin] = useState(false);
@@ -330,7 +336,7 @@ const App: React.FC = () => {
   // ================================================================
   useEffect(() => {
     // 濡傛灉宸茬粡鍦ㄥ够鐏墖妯″紡锛屾垨鎵撳紑浜?Lightbox锛屼笉鎵ц绌洪棽妫€娴?
-    if (showSlideshow || selectedPhotoIndex !== null || !isAtPageTop) {
+    if (showSlideshow || stretchSession || selectedPhotoIndex !== null || !isAtPageTop) {
       setHomeIdleSeconds(0);
       return;
     }
@@ -352,7 +358,7 @@ const App: React.FC = () => {
     }, 1000);
     
     return () => clearInterval(interval);
-  }, [showSlideshow, idlePaused, photos.length, selectedPhotoIndex, isAtPageTop]);
+  }, [showSlideshow, stretchSession, idlePaused, photos.length, selectedPhotoIndex, isAtPageTop]);
   
   // 鐢ㄦ埛鎿嶄綔鏃堕噸缃椤电┖闂茶鏃?
   useEffect(() => {
@@ -1217,9 +1223,7 @@ const App: React.FC = () => {
           onExifFrame={showRemoteTools ? () => {
             setExifFramePhoto(filteredPhotos[selectedPhotoIndex]);
           } : undefined}
-          onPixelStretch={() => {
-            setPixelStretchPhotoId(filteredPhotos[selectedPhotoIndex].id);
-          }}
+          onPixelStretch={() => openPixelStretch(filteredPhotos[selectedPhotoIndex])}
         />
       )}
 
@@ -1229,7 +1233,7 @@ const App: React.FC = () => {
         onDelete={showAdminFeatures ? async id => { await handleDeletePhoto(id); setMapPhoto(null); } : undefined}
         onAIAnalysis={showRemoteTools ? () => { setAiAnalysisPhoto(mapPhoto); setShowAIAnalysis(true); } : undefined}
         onExifFrame={() => setExifFramePhoto(mapPhoto)}
-        onPixelStretch={() => setPixelStretchPhotoId(mapPhoto.id)} />}
+        onPixelStretch={() => openPixelStretch(mapPhoto)} />}
       {showSlideshow && (
         <Slideshow
           photos={slideshowPhotos}
@@ -1257,12 +1261,8 @@ const App: React.FC = () => {
         />
       )}
 
-      {pixelStretchPhotoId && (
-        <PixelStretchPanel
-          photos={mapPhoto && !photos.some(photo => photo.id === mapPhoto.id) ? [mapPhoto, ...photos] : photos}
-          initialPhotoId={pixelStretchPhotoId}
-          onClose={() => setPixelStretchPhotoId(null)}
-        />
+      {stretchSession && (
+        <PixelStretchPanel {...stretchSession} onClose={() => setStretchSession(null)} />
       )}
 
       {exifFramePhoto && (

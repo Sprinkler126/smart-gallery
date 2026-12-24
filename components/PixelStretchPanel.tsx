@@ -5,13 +5,14 @@ import {
 } from 'lucide-react';
 import type { Photo } from '../types';
 import {
-  boxBetween, clamp, editRects, edges, generateRects, horizontal, intersects, makeSeed, sampleRegion,
+  boxBetween, clamp, editRects, edges, generateRects, horizontal, intersects, makeSeed, sampleRegion, scaleRect,
   type Edge, type Mode, type Point, type StretchRect,
 } from './pixelStretch/layout';
 import {
   canvasOf, context, makeMask, previewSize, readSamplingMask, renderEffect, trace,
   type MaskEdit, type Settings, type Stroke,
 } from './pixelStretch/render';
+import { loadEditorImage, loadImage, originalSource } from './pixelStretch/images';
 import { subjectMask } from './pixelStretch/subject';
 import './pixelStretch/panel.css';
 
@@ -45,11 +46,6 @@ const tips: Record<Tool, string> = {
 const isBlocks = (mode: Mode) => mode === 'blocks' || mode === 'abstract';
 const isMaskTool = (tool: Tool) => tool === 'add' || tool === 'erase' || tool === 'polygon';
 const safeFilename = (name: string) => name.trim().replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '-').slice(0, 80) || 'photo';
-function getSource(photo: Photo) {
-  const url = photo.originalUrl || photo.url || photo.previewUrl || photo.thumbnail || '';
-  return /^(?:https?:|blob:|data:|\/|$)/.test(url) ? url : '/photowall/' + url;
-}
-
 function slider(label: string, value: number, change: (n: number) => void, min = 0, max = 100, unit = '%', step = 1) {
   return <label className="ps-slider"><span>{label}<output>{value}{unit}</output></span>
     <input type="range" aria-label={label} min={min} max={max} step={step} value={value}
@@ -60,6 +56,9 @@ function slider(label: string, value: number, change: (n: number) => void, min =
 const Editor: React.FC<{ photo: Photo; picker: React.ReactNode; onClose: () => void }> = ({ photo, picker, onClose }) => {
   const [image, setImage] = useState<HTMLImageElement>();
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const requests = useRef<AbortController | null>(null);
   const [exporting, setExporting] = useState(false);
   const [segmenting, setSegmenting] = useState<'person' | 'subject' | null>(null);
   const [mode, setMode] = useState<Mode>('side');
@@ -103,17 +102,19 @@ const Editor: React.FC<{ photo: Photo; picker: React.ReactNode; onClose: () => v
   const samplingMask = useMemo(() => image && protect && skipSubject ? readSamplingMask(mask, image) : null,
     [image, mask, protect, skipSubject]);
   const settings: Settings = { mode, edge, position, band, strength, fade, rects, strokes, samplingMask };
-  const source = getSource(photo);
+  const source = originalSource(photo);
 
   useEffect(() => {
-    const img = new Image();
-    img.onload = () => setImage(img);
-    img.onerror = () => setError('无法加载这张照片，请换一张重试。');
-    if (/^https?:/.test(source)) img.crossOrigin = 'anonymous';
-    if (source) img.src = source;
-    else setError('这张照片没有可用的图片地址。');
-    return () => { img.onload = img.onerror = null; };
-  }, [source]);
+    const controller = new AbortController();
+    requests.current = controller;
+    setLoadError('');
+    loadEditorImage(photo, controller.signal).then(img => {
+      if (!controller.signal.aborted) setImage(img);
+    }).catch(cause => {
+      if (!controller.signal.aborted) setLoadError(cause.message);
+    });
+    return () => controller.abort();
+  }, [photo, attempt]);
 
   function chooseTool(next: Tool) {
     setDrag(null);
@@ -361,9 +362,27 @@ const Editor: React.FC<{ photo: Photo; picker: React.ReactNode; onClose: () => v
     setExporting(true);
     setError('');
     try {
-      const output = canvasOf(width, height);
-      const fullMask = protect ? makeMask(image, width, height, edits) : null;
-      renderEffect(output, image, settings, fullMask);
+      // Download the original only for export. Never silently save a small thumbnail.
+      const original = image.src === new URL(source, document.baseURI).href
+        ? image : await loadImage(source, requests.current!.signal, 120000).catch(() => {
+          throw new Error('原图加载失败，编辑内容已保留，请重试导出。');
+        });
+      const w = original.naturalWidth;
+      const h = original.naturalHeight;
+      const sx = w / width;
+      const sy = h / height;
+      const point = (p: Point) => ({ x: p.x * sx, y: p.y * sy });
+      const output = canvasOf(w, h);
+      const fullMask = protect ? makeMask(image, w, h, edits) : null;
+      renderEffect(output, original, {
+        ...settings,
+        band: band === 1 ? 1 : Math.round(band * (horizontal(edge) ? sx : sy)),
+        rects: rects.map(r => scaleRect(r, sx, sy)).filter(r => r.w > 0 && r.h > 0),
+        strokes: strokes.map(s => ({
+          ...s, start: point(s.start), end: point(s.end), width: Math.max(1, Math.round(s.width * Math.min(sx, sy))),
+        })),
+        samplingMask: samplingMask && { ...samplingMask, sx: samplingMask.width / w, sy: samplingMask.height / h },
+      }, fullMask);
       if (fullMask) fullMask.width = 0;
       const blob = await new Promise<Blob | null>(resolve => output.toBlob(resolve, 'image/png'));
       output.width = 0;
@@ -435,13 +454,16 @@ const Editor: React.FC<{ photo: Photo; picker: React.ReactNode; onClose: () => v
               const point = pointAt(event);
               selectBlocks(point, point, false, true);
               setMenu({ x: clamp(event.clientX, 8, window.innerWidth - 190), y: clamp(event.clientY, 8, window.innerHeight - 115) });
-            }} /> : !error && <Loader2 className="ps-spin" />}
+            }} /> : loadError
+              ? <button style={{ margin: 'auto', flex: 'none' }} onClick={() => setAttempt(n => n + 1)}>重新加载</button>
+              : <Loader2 className="ps-spin" />}
         </div>
-        <div className="ps-tip" role="status">{error || (segmenting ? '正在生成主体蒙版，首次使用可能需要一些时间…' : tips[tool])}</div>
+        <div className="ps-tip" role="status">{loadError || error || (!image ? '正在加载照片预览…'
+          : exporting ? '正在加载原图并导出 PNG…' : segmenting ? '正在生成主体蒙版，首次使用可能需要一些时间…' : tips[tool])}</div>
       </div>
       <aside>
         <section>
-          <div className="ps-label">拉伸方式 {image && <small>{width} × {height}</small>}</div>
+          <div className="ps-label">拉伸方式 {image && <small>预览 {width} × {height}</small>}</div>
           <div className="ps-grid">{styles.map(([key, name, Icon]) =>
             <button key={key} aria-pressed={mode === key} onClick={() => chooseMode(key)}><Icon/>{name}</button>
           )}</div>
@@ -547,7 +569,7 @@ export default function PixelStretchPanel({ photos, initialPhotoId, onClose }: P
       {photos.map(item => <option key={item.id} value={item.id}>{item.title || item.id}</option>)}
     </select>, [photos, photo?.id]);
   return <div className="ps-panel" role="dialog" aria-modal="true" aria-label="像素拉伸">
-    {photo ? <Editor key={getSource(photo)} photo={photo} picker={picker} onClose={onClose} /> :
+    {photo ? <Editor key={photo.id} photo={photo} picker={picker} onClose={onClose} /> :
       <button onClick={onClose}>暂无可用照片，关闭</button>}
   </div>;
 }
